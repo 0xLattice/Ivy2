@@ -37,6 +37,9 @@ final class TextTests: XCTestCase {
             XCTAssertEqual(hexWord(value), String(format: "%04x", value))
         }
         XCTAssertEqual(hexByte(0x1ab), "ab")
+        let bytes = (0..<64).map { UInt8(truncatingIfNeeded: $0 * 37) }
+        XCTAssertEqual(lowercaseHex(bytes), bytes.map { String(format: "%02x", $0) }.joined())
+        XCTAssertEqual(lowercaseHex([UInt8]()), "")
     }
 
     func testSplittingMatchesFoundation() {

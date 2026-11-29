@@ -468,7 +468,7 @@ extension IvyCore {
     /// Looks up a random key, which refreshes the buckets it passes through.
     mutating func refreshRoutingTable() {
         guard isRunning, case .overlay = config.mode else { return }
-        let target = random.bytes32().map { hexByte($0) }.joined()
+        let target = lowercaseHex(random.bytes32())
         startLookup(target: target, waiter: .refresh)
     }
 

@@ -3,9 +3,23 @@
 /// WebAssembly build of the core cannot afford; these keep the core on
 /// FoundationEssentials alone.
 
+/// `bytes` as lowercase hex, two digits a byte.
+public func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
+    var utf8: [UInt8] = []
+    utf8.reserveCapacity(bytes.underestimatedCount * 2)
+    for byte in bytes {
+        utf8.append(hexDigit(byte >> 4))
+        utf8.append(hexDigit(byte & 0x0f))
+    }
+    return String(decoding: utf8, as: UTF8.self)
+}
+
 public func hexByte(_ value: UInt8) -> String {
-    let digits: [Character] = Array("0123456789abcdef")
-    return String([digits[Int(value >> 4)], digits[Int(value & 0x0f)]])
+    lowercaseHex(CollectionOfOne(value))
+}
+
+private func hexDigit(_ nibble: UInt8) -> UInt8 {
+    nibble < 10 ? UInt8(ascii: "0") + nibble : UInt8(ascii: "a") + nibble - 10
 }
 
 func hexByte(_ value: Int) -> String {
@@ -13,7 +27,7 @@ func hexByte(_ value: Int) -> String {
 }
 
 func hexWord(_ value: UInt16) -> String {
-    hexByte(UInt8(value >> 8)) + hexByte(UInt8(value & 0xff))
+    lowercaseHex([UInt8(value >> 8), UInt8(value & 0xff)])
 }
 
 /// `string` split at every "::", as `components(separatedBy:)` splits it.
