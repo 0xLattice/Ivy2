@@ -368,7 +368,7 @@ public final class Simulation {
 
     /// A digest of every effect so far, in order: equal for equal runs.
     public var traceDigest: String {
-        return Data(digest.finalize()).map { hexByte($0) }.joined()
+        return lowercaseHex(Data(digest.finalize()))
     }
 
     // MARK: - The event loop

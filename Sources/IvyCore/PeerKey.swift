@@ -40,7 +40,7 @@ public struct PeerKey: Hashable, Sendable, Comparable, CustomStringConvertible {
     }
 
     public var hex: String {
-        rawRepresentation.map { hexByte($0) }.joined()
+        lowercaseHex(rawRepresentation)
     }
 
     public var description: String { hex }

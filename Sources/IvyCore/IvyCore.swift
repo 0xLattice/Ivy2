@@ -187,9 +187,9 @@ public struct IvyCore: Sendable {
         self.scheme = scheme ?? Ed25519Scheme(signingKey: config.signingKey)
         self.ledger = ledger
         self.random = random
-        self.providerSheddingSecret = Router.hash(
-            "ivy.provider-shedding.v1:" + config.signingKey.rawRepresentation.map(hexByte).joined()
-        ).map(hexByte).joined()
+        self.providerSheddingSecret = lowercaseHex(Router.hash(
+            "ivy.provider-shedding.v1:" + lowercaseHex(config.signingKey.rawRepresentation)
+        ))
         self.router = Router(localID: PeerID(publicKey: config.publicKey), k: config.kBucketSize)
     }
 

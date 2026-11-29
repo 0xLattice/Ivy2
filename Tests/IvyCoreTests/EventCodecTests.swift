@@ -634,7 +634,7 @@ final class EventCodecTests: XCTestCase {
     // MARK: - Golden vectors
 
     private static func hex(_ bytes: Data) -> String {
-        bytes.map { hexByte($0) }.joined()
+        lowercaseHex(bytes)
     }
 
     /// The file a TypeScript test decodes and encodes again: what keeps the
