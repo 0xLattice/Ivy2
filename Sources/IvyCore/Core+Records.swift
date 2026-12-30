@@ -62,11 +62,13 @@ extension IvyCore {
             .filter { $0.endpoint.publicKey != localKey.hex }
         // Nor is a record naming a peer already connected: it tells the
         // caller of no one new, so only a record naming a peer this node has
-        // no session with answers without asking the network.
-        guard !cached.contains(where: { !hasEndpointSession(PeerID(publicKey: $0.endpoint.publicKey)) }) else {
-            return complete(request, withAddresses
-                ? .providers(cached)
-                : .endpoints(uniqueProviderEndpoints(cached.map(\.endpoint))))
+        // no session with answers without asking the network. Web addresses
+        // are for others to dial, who need every provider there is: a known
+        // one may be gone, and must not hide those that announced later.
+        guard withAddresses || !cached.contains(where: {
+            !hasEndpointSession(PeerID(publicKey: $0.endpoint.publicKey))
+        }) else {
+            return complete(request, .endpoints(uniqueProviderEndpoints(cached.map(\.endpoint))))
         }
         startProviderSearch(
             rootCID: rootCID,
