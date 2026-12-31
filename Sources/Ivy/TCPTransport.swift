@@ -26,6 +26,8 @@ final class TCPStream: ChannelInboundHandler, TransportConnection, @unchecked Se
     private var context: ChannelHandlerContext?
     private var requested = false
     private var pending = Data()
+    /// Called once, when the socket becomes active.
+    var onActive: (() -> Void)?
 
     init(channel: Channel) {
         self.channel = channel
@@ -139,6 +141,8 @@ final class TCPStream: ChannelInboundHandler, TransportConnection, @unchecked Se
     func channelActive(context: ChannelHandlerContext) {
         // A request made before the socket was active could not be read then.
         if requested, pending.isEmpty { context.read() }
+        onActive?()
+        onActive = nil
         context.fireChannelActive()
     }
 

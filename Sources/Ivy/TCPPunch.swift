@@ -7,6 +7,12 @@ import NIOPosix
 /// each from a port it told the other. Each peer's first packet opens its own
 /// NAT for the other's, so neither needs to be reachable beforehand.
 ///
+/// Two connections between the same pair of ports cannot both live, and each
+/// end would keep the one it accepted. So only the end that starts the
+/// handshake dials at once. The other takes what arrives, and dials only if
+/// nothing has: then a NAT is in the way of the first end's packets, and its
+/// own packet is what opens it.
+///
 /// The port is one the system chose, and a NAT is assumed to keep it: one
 /// that gives the connection another port outside cannot be reached this way.
 /// IPv4 only.
@@ -63,9 +69,11 @@ final class TCPPunchSocket: PunchSocket, @unchecked Sendable {
             .childChannelOption(.autoRead, value: false)
             .childChannelInitializer { [weak self] channel in
                 let stream = TCPStream(channel: channel)
-                return channel.pipeline.addHandler(stream).map { [weak self] in
+                // Handed over once it is active: bytes sent before are lost.
+                stream.onActive = { [weak self] in
                     if let self { self.arrived(stream) } else { stream.close() }
                 }
+                return channel.pipeline.addHandler(stream)
             }
         guard let channel = try? await bootstrap.bind(host: "0.0.0.0", port: 0).get() else { return false }
         lock.withLock { listener = channel }
@@ -89,6 +97,7 @@ final class TCPPunchSocket: PunchSocket, @unchecked Sendable {
 
         let port = self.port
         let dialling = Task {
+            if !initiator { try? await Task.sleep(for: Self.retryInterval) }
             while !Task.isCancelled, ContinuousClock.now < deadline {
                 for target in targets where !Task.isCancelled {
                     if let stream = await self.dial(target, from: port) { self.arrived(stream) }
