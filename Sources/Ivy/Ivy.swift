@@ -594,7 +594,8 @@ public actor Ivy {
     }
 
     /// `discoverProviders`, with the web addresses each provider's record
-    /// carries: what a browser can dial.
+    /// carries: what a browser can dial. Always asks the network, and adds
+    /// what this node already knew.
     public func discoverProviderAddresses(rootCID: String) async -> [DiscoveredProvider] {
         guard case .providers(let providers) = await self.await(
             .discoverProviderAddresses(rootCID: rootCID)) else { return [] }

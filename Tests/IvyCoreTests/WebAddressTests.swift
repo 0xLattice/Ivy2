@@ -97,6 +97,26 @@ final class WebAddressTests: XCTestCase {
         XCTAssertEqual(answer(asker, root: "root"), [route])
     }
 
+    /// A node that knows a provider it has no session with still asks the
+    /// network for web addresses: a reader is told of a provider that
+    /// announced later, beside the one known, which may be gone.
+    func testAKnownProviderDoesNotHideOneThatAnnouncedLater() throws {
+        let sim = Simulation()
+        let node = sim.node()
+        let responder = DiscoveryScriptedPeer(sim, to: node, index: 0)
+        let expiry = sim.unixSeconds + 600
+        let records = (0..<2).map { index in
+            ProviderRecord(
+                endpoint: sim.discoveryUnreachableEndpoint(index: index), expiresAt: expiry,
+                webAddresses: [WebAddress(url: "wss://keeper\(index).example/ivy")])
+        }
+        let routes = records.map { DiscoveredProvider(endpoint: $0.endpoint, webAddresses: $0.webAddresses) }
+        let first = search(sim, node, root: "root", peers: [responder], answers: [ObjectIdentifier(responder): [records[0]]])
+        XCTAssertEqual(first, [routes[0]])
+        let later = search(sim, node, root: "root", peers: [responder], answers: [ObjectIdentifier(responder): records])
+        XCTAssertEqual(Set(try XCTUnwrap(later)), Set(routes))
+    }
+
     /// A referral naming a provider's endpoint with other addresses is a
     /// route of its own beside the honest one, never a replacement; and no
     /// referral touches what a provider announced for itself.
