@@ -179,7 +179,7 @@ final class ServingQueueSimulationTests: XCTestCase {
     // under pressure, a peer with standing goes before one without
     func testPeerWithStandingFirst() {
         let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
-        fixture.server.ledger.setStanding(Int(2 * gib), for: fixture.clients[2].peer)
+        fixture.server.ledger.setStanding(Int(1.5 * gib), for: fixture.clients[2].peer)
         let holder = fixture.fetch(0, "holder")
         let stranger = fixture.fetch(1, "stranger")
         let payer = fixture.fetch(2, "payer")
@@ -192,7 +192,7 @@ final class ServingQueueSimulationTests: XCTestCase {
         XCTAssertTrue(fixture.served(holder, 0, "holder"))
         XCTAssertTrue(fixture.served(payer, 2, "payer"))
         XCTAssertTrue(fixture.served(stranger, 1, "stranger"))
-        XCTAssertLessThan(fixture.server.ledger.standing(for: fixture.clients[2].peer), Int(2 * gib))
+        XCTAssertLessThan(fixture.server.ledger.standing(for: fixture.clients[2].peer), Int(1.5 * gib))
         XCTAssertServingIdle(fixture.server)
     }
 
