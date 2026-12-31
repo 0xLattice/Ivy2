@@ -151,6 +151,7 @@ public struct IvyCore: Sendable {
     /// time counts as at it.
     var servingPasses: [ServingAccount: Double] = [:]
     var servingVirtualTime: Double = 0
+    var servingShareVirtualTime = 0.0
     /// Volumes served and their bytes: the usual size a granted slot is
     /// charged before its Volume's own is known.
     var servedVolumes = 0.0

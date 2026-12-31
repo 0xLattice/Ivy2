@@ -134,8 +134,9 @@ It does not disconnect the peer or prevent messages and other roots from
 using the same session.
 
 Ivy reads Tally only to weight peers waiting for a serving slot under load,
-in direct proportion to their standing; content the application gave a share
-is weighted by that share instead, and everything else shares one weight.
+in direct proportion to their standing, and everything else shares one
+weight. Content the application put in a share is served from what that
+leaves, by the shares' weights.
 It never refuses a peer, or the node's own requests, by it. Ivy also records
 traffic and protocol violations in Tally.
 

@@ -14,16 +14,25 @@ enum ServingClaim: Hashable, Sendable {
 
 /// Whom a served Volume is charged to.
 enum ServingAccount: Hashable, Sendable {
-    /// Content the operator gave a weight, whoever asks for it.
+    /// Content the application put in a share, whoever asks for it.
     case share(String)
     /// A peer with standing, weighted in proportion to it.
     case peer(PeerID)
     /// Everything else, as one account however many ask.
     case rest
+
+    /// Shares are served from what the node's own content leaves.
+    var isShare: Bool {
+        if case .share = self { return true }
+        return false
+    }
 }
 
-/// Content the operator weights as one account: a publisher's files, an
-/// application's release. Requests for its roots are charged to it.
+/// Content the application serves for someone else, weighted as one account:
+/// a publisher's files, an application's release. Requests for its roots are
+/// charged to it, and wait behind requests for content in no share: what a
+/// node holds for itself (its chains, its operator's own files) comes first,
+/// and shares divide what that leaves, among themselves by weight.
 public struct ServingShare: Sendable, Equatable {
     public var weight: Double
     public var roots: Set<String>
@@ -38,7 +47,11 @@ public struct ServingShare: Sendable, Equatable {
 }
 
 struct ServingTicket: Sendable {
-    let account: ServingAccount
+    /// Every account the claim may be charged to; it waits in each, and is
+    /// charged to the one that is served first.
+    let accounts: [ServingAccount]
+    let root: String
+    let peer: PeerID?
     let requester: String
     let arrival: UInt64
 }
@@ -143,14 +156,17 @@ struct WaitingServingAccount: Sendable {
 extension IvyCore {
     // MARK: - Accounts
 
-    /// An account's share of contended serving. A share weighs what the
-    /// operator set; a peer weighs `servingWeightPerGiB` for each GiB of
-    /// standing (the bytes it paid for or served this node verified, less the
-    /// Volume bytes this node served it), in direct proportion, so splitting
-    /// standing over several identities gains nothing; everything else weighs
-    /// `servingRestWeight` together, so a thousand new identities weigh what
-    /// one does. Standing that weighs less than the rest is no account of
-    /// its own (0): that peer is served with the rest, never behind it.
+    /// An account's weight in contended serving. A share weighs what the
+    /// application set, against the other shares. A peer weighs
+    /// `servingWeightPerGiB` for each GiB of standing (the bytes it paid for
+    /// or served this node verified, less the Volume bytes this node served
+    /// it), in direct proportion, so splitting standing over several
+    /// identities gains nothing; everything else weighs `servingRestWeight`
+    /// together, so a thousand new identities weigh what one does. Standing
+    /// that weighs less than the rest is no account of its own (0): that
+    /// peer is served with the rest, never behind it. Peers with an account
+    /// of their own keep out of the rest, so those without standing have the
+    /// whole of it.
     func servingWeight(of account: ServingAccount) -> Double {
         switch account {
         case .share(let name):
@@ -164,28 +180,29 @@ extension IvyCore {
         }
     }
 
+    /// Shares and the node's own content each keep a virtual time: their
+    /// weights are not in one unit.
+    private func servingVirtualTime(for account: ServingAccount) -> Double {
+        account.isShare ? servingShareVirtualTime : servingVirtualTime
+    }
+
     /// Where an account stands: what it has had for its weight, never behind
     /// the virtual time, so an account that stayed away gains no backlog.
     private func servingPass(of account: ServingAccount) -> Double {
-        max(servingPasses[account] ?? servingVirtualTime, servingVirtualTime)
+        let time = servingVirtualTime(for: account)
+        return max(servingPasses[account] ?? time, time)
     }
 
-    /// The account a request is charged to: of those that apply (each share
-    /// covering the root, the peer's own if it has standing, and the rest),
-    /// the one that has had least for its weight. So neither standing nor a
-    /// share ever serves a request later than having neither would.
-    private func servingAccount(root: String, peer: PeerID?) -> ServingAccount {
-        var chosen = ServingAccount.rest
-        var pass = servingPass(of: .rest)
-        if let peer, servingWeight(of: .peer(peer)) > 0 {
-            let own = servingPass(of: .peer(peer))
-            if own <= pass { (chosen, pass) = (.peer(peer), own) }
+    /// The accounts a request may be charged to: every share covering its
+    /// root, in each of which it waits, to be charged to whichever is served
+    /// first; or, for content in no share, the peer's own account if it has
+    /// one, else the rest.
+    private func servingAccounts(root: String, peer: PeerID?) -> [ServingAccount] {
+        if let names = servingShareNames[root], !names.isEmpty {
+            return names.sorted().map { .share($0) }
         }
-        for name in (servingShareNames[root] ?? []).sorted().reversed() {
-            let share = servingPass(of: .share(name))
-            if share <= pass { (chosen, pass) = (.share(name), share) }
-        }
-        return chosen
+        if let peer, servingWeight(of: .peer(peer)) > 0 { return [.peer(peer)] }
+        return [.rest]
     }
 
     mutating func setServingShare(name: String, weight: Double, roots: [String]) {
@@ -195,14 +212,16 @@ extension IvyCore {
                 if servingShareNames[root]?.isEmpty == true { servingShareNames[root] = nil }
             }
         }
-        guard weight.isFinite, weight > 0 else {
+        if weight.isFinite, weight > 0 {
+            let roots = Set(roots)
+            servingShares[name] = ServingShare(
+                weight: weight, roots: roots, servedBytes: servingShares[name]?.servedBytes ?? 0)
+            for root in roots { servingShareNames[root, default: []].insert(name) }
+        } else {
             servingShares[name] = nil
-            return
         }
-        let roots = Set(roots)
-        servingShares[name] = ServingShare(
-            weight: weight, roots: roots, servedBytes: servingShares[name]?.servedBytes ?? 0)
-        for root in roots { servingShareNames[root, default: []].insert(name) }
+        refileServingTickets(waitingOn: .share(name))
+        dispatchServingSlots()
     }
 
     // MARK: - Slots
@@ -267,47 +286,60 @@ extension IvyCore {
     mutating func takeServingSlotOrWait(
         _ claim: ServingClaim, root: String, peer: PeerID?, requester: String
     ) -> Bool {
-        let account = servingAccount(root: root, peer: peer)
         if servingTickets.isEmpty, hasFreeServingSlot, !servingPaused {
-            holdServingSlot(claim, account: account, weight: 0)
+            let accounts = servingAccounts(root: root, peer: peer)
+            holdServingSlot(claim, account: accounts[0], weight: 0)
             return true
         }
         nextServingTicketArrival &+= 1
-        servingTickets[claim] = ServingTicket(
-            account: account, requester: requester, arrival: nextServingTicketArrival)
-        waitingServingAccounts[account, default: WaitingServingAccount()]
-            .append(claim, requester: requester, arrival: nextServingTicketArrival)
+        fileServingTicket(
+            claim, root: root, peer: peer, requester: requester, arrival: nextServingTicketArrival)
         if servingPaused { timers.set(.servingRate, at: servingPausedUntil) }
         return false
     }
 
+    private mutating func fileServingTicket(
+        _ claim: ServingClaim, root: String, peer: PeerID?, requester: String, arrival: UInt64
+    ) {
+        let accounts = servingAccounts(root: root, peer: peer)
+        servingTickets[claim] = ServingTicket(
+            accounts: accounts, root: root, peer: peer, requester: requester, arrival: arrival)
+        for account in accounts {
+            waitingServingAccounts[account, default: WaitingServingAccount()]
+                .append(claim, requester: requester, arrival: arrival)
+        }
+    }
+
     mutating func removeServingTicket(_ claim: ServingClaim) {
         guard let ticket = servingTickets.removeValue(forKey: claim) else { return }
-        waitingServingAccounts[ticket.account]?.remove(claim, requester: ticket.requester)
-        if waitingServingAccounts[ticket.account]?.isEmpty == true {
-            waitingServingAccounts[ticket.account] = nil
+        for account in ticket.accounts {
+            waitingServingAccounts[account]?.remove(claim, requester: ticket.requester)
+            if waitingServingAccounts[account]?.isEmpty == true {
+                waitingServingAccounts[account] = nil
+            }
         }
     }
 
-    /// An account that lost its weight while claims waited (its share was
-    /// removed, its standing spent) waits with the rest from here on.
-    private mutating func moveWaitingToRest(_ account: ServingAccount) {
-        guard let waiting = waitingServingAccounts.removeValue(forKey: account) else { return }
-        var moved: [(claim: ServingClaim, arrival: UInt64, requester: String)] = []
-        for (name, requester) in waiting.requesters {
-            for claim in requester.waiting { moved.append((claim.claim, claim.arrival, name)) }
-        }
-        for claim in moved.sorted(by: { $0.arrival < $1.arrival }) {
-            servingTickets[claim.claim] = ServingTicket(
-                account: .rest, requester: claim.requester, arrival: claim.arrival)
-            waitingServingAccounts[.rest, default: WaitingServingAccount()]
-                .append(claim.claim, requester: claim.requester, arrival: claim.arrival)
+    /// Claims waiting on an account that changed (a share set or removed, a
+    /// peer's standing spent) are filed again under the accounts that apply
+    /// now, keeping their place by arrival.
+    private mutating func refileServingTickets(waitingOn account: ServingAccount) {
+        guard let waiting = waitingServingAccounts[account] else { return }
+        var claims: [ServingClaim] = []
+        for requester in waiting.requesters.values { claims += requester.waiting.map(\.claim) }
+        for claim in claims {
+            guard let ticket = servingTickets[claim] else { continue }
+            removeServingTicket(claim)
+            fileServingTicket(
+                claim, root: ticket.root, peer: ticket.peer, requester: ticket.requester,
+                arrival: ticket.arrival)
         }
     }
 
-    /// Hands freed slots to waiting claims: the waiting account that has had
-    /// least for its weight goes next (the heavier among equals, then the
-    /// older claim). It is charged a Volume of the usual size when the slot
+    /// Hands freed slots to waiting claims. Content in no share goes before
+    /// any share. Within each, the waiting account that has had least for
+    /// its weight goes next (the heavier among equals, then the older
+    /// claim). It is charged a Volume of the usual size when the slot
     /// is granted and the difference is settled when the Volume's size is
     /// known, so each waiting account's share of the bytes is in proportion
     /// to its weight, and so is its share of the slots meanwhile.
@@ -331,32 +363,34 @@ extension IvyCore {
                     break
                 }
                 if let current = chosen,
-                   (pass, -weight, claim.arrival) > (current.pass, -current.weight, current.arrival) {
+                   (account.isShare ? 1 : 0, pass, -weight, claim.arrival)
+                    > (current.account.isShare ? 1 : 0, current.pass, -current.weight, current.arrival) {
                     continue
                 }
                 chosen = (account, claim.claim, claim.arrival, claim.requester, pass, weight)
             }
             if let spent {
-                moveWaitingToRest(spent)
+                refileServingTickets(waitingOn: spent)
                 continue
             }
             guard let next = chosen else { break }
             let weight = next.weight
             // Virtual time never moves backwards, or accounts joining after
             // it would start below those already waiting.
-            servingVirtualTime = max(servingVirtualTime, next.pass)
-            servingPasses[next.account] = next.pass + usualVolumeBytes / weight
-            servingTickets[next.claim] = nil
-            waitingServingAccounts[next.account]?.grant(next.claim, requester: next.requester)
-            if waitingServingAccounts[next.account]?.isEmpty == true {
-                waitingServingAccounts[next.account] = nil
+            if next.account.isShare {
+                servingShareVirtualTime = max(servingShareVirtualTime, next.pass)
+            } else {
+                servingVirtualTime = max(servingVirtualTime, next.pass)
             }
+            servingPasses[next.account] = next.pass + usualVolumeBytes / weight
+            waitingServingAccounts[next.account]?.grant(next.claim, requester: next.requester)
+            removeServingTicket(next.claim)
             holdServingSlot(next.claim, account: next.account, weight: weight)
             granted.append(next.claim)
         }
         if servingPasses.count > 2 * waitingServingAccounts.count + 64 {
             servingPasses = servingPasses.filter {
-                $0.value > servingVirtualTime || waitingServingAccounts[$0.key] != nil
+                $0.value > servingVirtualTime(for: $0.key) || waitingServingAccounts[$0.key] != nil
             }
         }
         for claim in granted {
@@ -438,6 +472,8 @@ extension IvyCore {
         servingTurns.removeAll()
         servingCharges.removeAll()
         servingPasses.removeAll()
+        servingVirtualTime = 0
+        servingShareVirtualTime = 0
         timers.cancel(.servingRate)
     }
 }

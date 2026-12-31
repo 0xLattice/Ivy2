@@ -662,10 +662,16 @@ Ivy serves any authenticated peer and never rate-limits its own requests.
 - With a free slot and nobody waiting, a request is served at once. With
   `servingBytesPerSecond` set, slots are granted no faster than that rate
   sends.
-- When requests wait, what frees up is shared by weight among the accounts
-  waiting. A request is charged to a share the application set over its root
-  (`setServingShare`), to the peer's own account, or to the rest, whichever
-  has had least for its weight.
+- Content in no share goes first: what the node holds for itself is never
+  served behind what the application serves for others. Among such requests,
+  what frees up is shared by weight between each peer's own account and the
+  rest.
+- A share (`setServingShare`) is content the application serves for someone
+  else. Requests for its roots, whoever asks, are charged to it and served
+  from what the node's own content leaves. Shares divide that among
+  themselves by weight, so only the ratio of their weights matters. A root
+  in several shares waits in each and is charged to whichever is served
+  first.
 - A peer's account weighs `servingWeightPerGiB` for each GiB of its standing
   in the ledger (Tally in production), in direct proportion, so standing
   split over several keys weighs no more. Standing that weighs less than
