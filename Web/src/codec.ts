@@ -130,6 +130,7 @@ export type Request =
   | { kind: 'discoverProviderAddresses'; rootCID: string }
   | { kind: 'recycleSession'; peer: AuthenticatedPeer }
   | { kind: 'disconnectSession'; peer: AuthenticatedPeer }
+  | { kind: 'takeServingTurn'; rootCID: string; requester: string }
   | {
       kind: 'fetchVolumeFromSessions';
       from: AuthenticatedPeer[];
@@ -148,7 +149,9 @@ export type Command =
   | { kind: 'setRelaying'; peer: PeerID; relays: boolean }
   | { kind: 'stopProviding'; rootCID: string }
   | { kind: 'setWebAddresses'; addresses: WebAddress[] }
-  | { kind: 'setAutoRelay'; enabled: boolean };
+  | { kind: 'setAutoRelay'; enabled: boolean }
+  | { kind: 'setServingShare'; name: string; weight: number; roots: string[] }
+  | { kind: 'finishServingTurn'; request: bigint; bytes: bigint };
 
 export type JobResult =
   | { kind: 'entries'; entries: ContentEntry[] }
@@ -545,6 +548,10 @@ class Writer {
       case 'discoverProviderAddresses':
         this.uint8(15);
         return this.string(value.rootCID);
+      case 'takeServingTurn':
+        this.uint8(16);
+        this.string(value.rootCID);
+        return this.string(value.requester);
     }
   }
 
@@ -584,6 +591,18 @@ class Writer {
       case 'setAutoRelay':
         this.uint8(9);
         return this.bool(value.enabled);
+      case 'setServingShare': {
+        this.uint8(10);
+        this.string(value.name);
+        const bits = new DataView(new ArrayBuffer(8));
+        bits.setFloat64(0, value.weight);
+        this.uint64(bits.getBigUint64(0));
+        return this.list(value.roots, (root) => this.string(root));
+      }
+      case 'finishServingTurn':
+        this.uint8(11);
+        this.uint64(value.request);
+        return this.int64(value.bytes);
     }
   }
 
@@ -959,6 +978,8 @@ class Reader {
         };
       case 15:
         return { kind: 'discoverProviderAddresses', rootCID: this.string() };
+      case 16:
+        return { kind: 'takeServingTurn', rootCID: this.string(), requester: this.string() };
       default:
         throw new Error(`unknown request ${tag}`);
     }
@@ -991,6 +1012,19 @@ class Reader {
         return { kind: 'setWebAddresses', addresses: this.list(() => this.webAddress()) };
       case 9:
         return { kind: 'setAutoRelay', enabled: this.bool() };
+      case 10: {
+        const name = this.string();
+        const bits = new DataView(new ArrayBuffer(8));
+        bits.setBigUint64(0, this.uint64());
+        return {
+          kind: 'setServingShare',
+          name,
+          weight: bits.getFloat64(0),
+          roots: this.list(() => this.string()),
+        };
+      }
+      case 11:
+        return { kind: 'finishServingTurn', request: this.uint64(), bytes: this.int64() };
       default:
         throw new Error(`unknown command ${tag}`);
     }

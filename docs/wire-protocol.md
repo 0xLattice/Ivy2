@@ -659,13 +659,24 @@ Each frame obeys the route's negotiated cap.
 
 Ivy serves any authenticated peer and never rate-limits its own requests.
 
-- With a free slot and nobody waiting, a request is served at once.
-- When requests wait for a slot, freed slots are shared among the waiting
-  peers in proportion to their standing in the ledger (Tally in production).
-  A peer with none still advances.
+- With a free slot and nobody waiting, a request is served at once. With
+  `servingBytesPerSecond` set, slots are granted no faster than that rate
+  sends.
+- When requests wait, what frees up is shared by weight among the accounts
+  waiting. A request is charged to a share the application set over its root
+  (`setServingShare`), to the peer's own account, or to the rest, whichever
+  has had least for its weight.
+- A peer's account weighs `servingWeightPerGiB` for each GiB of its standing
+  in the ledger (Tally in production), in direct proportion, so standing
+  split over several keys weighs no more. Standing that weighs less than
+  `servingRestWeight` is no account: that peer is served with the rest.
+- The rest weighs `servingRestWeight` however many ask, so new keys gain
+  nothing. Inside an account those asking take turns.
+- The application's own serving of a Volume, over HTTP say, waits in the same
+  queue (`takeServingTurn`, `finishServingTurn`).
 - Standing rises by bytes the peer paid for and by verified content it served
-  this node, and falls by the Volume archive bytes this node served it,
-  contended or not.
+  this node, and falls by the Volume archive bytes this node served it on its
+  own account or with the rest, contended or not.
 - Ivy does not evict an authenticated connection by score. Evidence decays.
 
 ### Bundles

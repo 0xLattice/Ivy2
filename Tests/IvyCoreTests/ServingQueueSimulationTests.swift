@@ -14,12 +14,14 @@ private struct ServingFixture {
     init(
         clients count: Int,
         maxConcurrentContentRequests: Int = 64,
+        servingBytesPerSecond: Double = 0,
         maxInFlightVolumeBytes: Int = IvyConfig.defaultMaxInFlightVolumeBytes
     ) {
         // Deadlines are out of the way here: they have their own tests.
         server = sim.node(
             requestTimeout: .seconds(3_600),
             maxConcurrentContentRequests: maxConcurrentContentRequests,
+            servingBytesPerSecond: servingBytesPerSecond,
             maxInFlightVolumeBytes: maxInFlightVolumeBytes)
         // Clients send freely so these tests observe the server's queue.
         var clients: [Simulation.Node] = []
@@ -46,12 +48,39 @@ private struct ServingFixture {
 
     var waiting: Int { server.core.diagnostics.servingRequestsWaiting }
 
+    /// Weights `roots` as one account on the server.
+    func share(_ name: String, weight: Double, _ roots: [String]) {
+        sim.send(.command(.setServingShare(name: name, weight: weight, roots: roots)), to: server)
+    }
+
+    /// The application asks for a turn to serve `root` itself.
+    func turn(_ root: String, requester: String = "visitor") -> RequestID {
+        let request = sim.request(.takeServingTurn(rootCID: root, requester: requester), on: server)
+        sim.runHoldingReads(server)
+        return request
+    }
+
+    func finish(_ turn: RequestID, bytes: Int) {
+        sim.send(.command(.finishServingTurn(turn, bytes: bytes)), to: server)
+        sim.runHoldingReads(server)
+    }
+
+    /// Frees one slot at a time until nothing waits; the roots in the order served.
+    func drain() -> [String] {
+        let before = server.volumeReads.count
+        for _ in 0..<1_000 where waiting > 0 { sim.releaseNextRead(server) }
+        open()
+        return Array(server.volumeReads.dropFirst(before))
+    }
+
     /// Stops holding reads and runs until every client has its answers.
     func open() {
         sim.releaseStorage(server)
         sim.run(for: .seconds(5))
     }
 }
+
+private let gib = 1_073_741_824.0
 
 final class ServingQueueSimulationTests: XCTestCase {
     // without pressure, requests are served at once and never queue
@@ -65,7 +94,6 @@ final class ServingQueueSimulationTests: XCTestCase {
         }
         // No request ever became a ticket.
         XCTAssertEqual(fixture.server.core.nextServingTicketArrival, 0)
-        XCTAssertEqual(fixture.server.core.servingVirtualTime, 0)
         XCTAssertServingIdle(fixture.server)
     }
 
@@ -109,7 +137,7 @@ final class ServingQueueSimulationTests: XCTestCase {
     func testHelpfulPeerFirst() {
         let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
         // Client 2 has served this node verified content; client 1 has not.
-        fixture.server.ledger.setServingPriority(10_000, for: fixture.clients[2].peer)
+        fixture.server.ledger.setServingPriority(2 * gib, for: fixture.clients[2].peer)
         let holder = fixture.fetch(0, "holder")
         XCTAssertEqual(fixture.server.volumeReads, ["holder"])
         let stranger = fixture.fetch(1, "stranger")
@@ -151,7 +179,7 @@ final class ServingQueueSimulationTests: XCTestCase {
     // under pressure, a peer with standing goes before one without
     func testPeerWithStandingFirst() {
         let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
-        fixture.server.ledger.setStanding(10_000, for: fixture.clients[2].peer)
+        fixture.server.ledger.setStanding(Int(1.5 * gib), for: fixture.clients[2].peer)
         let holder = fixture.fetch(0, "holder")
         let stranger = fixture.fetch(1, "stranger")
         let payer = fixture.fetch(2, "payer")
@@ -164,7 +192,7 @@ final class ServingQueueSimulationTests: XCTestCase {
         XCTAssertTrue(fixture.served(holder, 0, "holder"))
         XCTAssertTrue(fixture.served(payer, 2, "payer"))
         XCTAssertTrue(fixture.served(stranger, 1, "stranger"))
-        XCTAssertLessThan(fixture.server.ledger.standing(for: fixture.clients[2].peer), 10_000)
+        XCTAssertLessThan(fixture.server.ledger.standing(for: fixture.clients[2].peer), Int(1.5 * gib))
         XCTAssertServingIdle(fixture.server)
     }
 
@@ -209,7 +237,6 @@ final class ServingQueueSimulationTests: XCTestCase {
         fixture.sim.stop(fixture.clients[1])
         fixture.sim.runHoldingReads(fixture.server)
         XCTAssertEqual(fixture.waiting, 0)
-        XCTAssertTrue(fixture.server.core.waitingServingPeers.isEmpty)
         fixture.open()
         XCTAssertTrue(fixture.served(holder, 0, "holder"))
         for fetch in leaver {
@@ -229,7 +256,6 @@ final class ServingQueueSimulationTests: XCTestCase {
         XCTAssertEqual(fixture.waiting, 1)
         fixture.sim.stop(fixture.server)
         XCTAssertEqual(fixture.waiting, 0)
-        XCTAssertTrue(fixture.server.core.waitingServingPeers.isEmpty)
         fixture.open()
         XCTAssertEqual(fixture.sim.volume(waiter, on: fixture.clients[1]), .empty)
         // The waiting request never reached storage.
@@ -258,40 +284,26 @@ final class ServingQueueSimulationTests: XCTestCase {
         XCTAssertServingIdle(fixture.server)
     }
 
-    // under sustained pressure a newcomer with no credit keeps being served, at its weighted share
+    // under sustained pressure a newcomer with no credit keeps being served, at the rest's share
     func testNewcomerSyncsUnderSustainedPressure() {
         let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
-        // 1 MiB of credit: weight 1 + log2(1 + 1024) ≈ 11 against the newcomer's 1.
-        fixture.server.ledger.setServingPriority(1_048_576, for: fixture.clients[1].peer)
+        // 4 GiB of credit weighs 4 against the 1 everyone without credit shares.
+        fixture.server.ledger.setServingPriority(4 * gib, for: fixture.clients[1].peer)
         _ = fixture.fetch(0, "holder")
-        XCTAssertEqual(fixture.server.volumeReads, ["holder"])
         var fetches: [(RequestID, Int)] = []
-        for index in 0..<30 {
-            fetches.append((fixture.fetch(1, "credited-\(index)"), 1))
-            XCTAssertEqual(fixture.waiting, index + 1)
-        }
-        for index in 0..<3 {
-            fetches.append((fixture.fetch(2, "newcomer-\(index)"), 2))
-            XCTAssertEqual(fixture.waiting, 31 + index)
-        }
-        // Grant one slot at a time and record who was served.
-        for grant in 1...33 {
-            fixture.sim.releaseNextRead(fixture.server)
-            XCTAssertEqual(fixture.server.volumeReads.count, grant + 1)
-        }
-        fixture.open()
+        for index in 0..<30 { fetches.append((fixture.fetch(1, "credited-\(index)"), 1)) }
+        for index in 0..<3 { fetches.append((fixture.fetch(2, "newcomer-\(index)"), 2)) }
+        XCTAssertEqual(fixture.waiting, 33)
+        let order = fixture.drain()
         for (fetch, client) in fetches {
             XCTAssertFalse(fixture.sim.volume(fetch, on: fixture.clients[client])?.entries.isEmpty ?? true)
         }
-
-        let order = Array(fixture.server.volumeReads.dropFirst())
         let newcomerPositions = order.indices.filter { order[$0].hasPrefix("newcomer") }
         XCTAssertEqual(newcomerPositions.count, 3)
-        // The newcomer is reached within one stride of the credited peer
-        // (about 11 grants) and then about every 12.
-        XCTAssertLessThanOrEqual(newcomerPositions.first ?? .max, 14)
+        // One Volume for the newcomer to about every four of the credited peer's.
+        XCTAssertLessThanOrEqual(newcomerPositions.first ?? .max, 5)
         for (earlier, later) in zip(newcomerPositions, newcomerPositions.dropFirst()) {
-            XCTAssertTrue((8...14).contains(later - earlier - 1), "\(newcomerPositions)")
+            XCTAssertTrue((3...5).contains(later - earlier - 1), "\(newcomerPositions)")
         }
         XCTAssertServingIdle(fixture.server)
     }
@@ -300,18 +312,16 @@ final class ServingQueueSimulationTests: XCTestCase {
     func testSequentialCreditedPeersCannotStarveNewcomer() {
         let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
         for credited in [0, 1] {
-            fixture.server.ledger.setServingPriority(1_048_576, for: fixture.clients[credited].peer)
+            fixture.server.ledger.setServingPriority(4 * gib, for: fixture.clients[credited].peer)
         }
         // Each credited peer syncs sequentially: the next request only after a reply.
         var current = [0, 1].map { fixture.fetch($0, "c\($0)-0") }
         var next = [1, 1]
-        XCTAssertEqual(fixture.server.volumeReads.count, 1)
         XCTAssertEqual(fixture.waiting, 1)
         let newcomer = fixture.fetch(2, "newcomer")
         XCTAssertEqual(fixture.waiting, 2)
 
         var grants = 0
-        var lastVirtualTime = fixture.server.core.servingVirtualTime
         while !fixture.server.volumeReads.contains("newcomer"), grants < 40 {
             let before = fixture.server.volumeReads.count
             fixture.sim.releaseNextRead(fixture.server)
@@ -320,26 +330,281 @@ final class ServingQueueSimulationTests: XCTestCase {
                 next[credited] += 1
             }
             XCTAssertGreaterThan(fixture.server.volumeReads.count, before)
-            XCTAssertGreaterThanOrEqual(fixture.server.core.servingVirtualTime, lastVirtualTime)
-            lastVirtualTime = fixture.server.core.servingVirtualTime
             grants += 1
         }
-        // Two credited peers at weight ~11 each against 1: the newcomer is
-        // reached within about two of their strides.
+        // Two credited peers at weight 4 each against 1: the newcomer is
+        // reached within about nine Volumes.
         XCTAssertTrue(fixture.server.volumeReads.contains("newcomer"))
-        XCTAssertLessThanOrEqual(grants, 30)
+        XCTAssertLessThanOrEqual(grants, 12)
         fixture.open()
         XCTAssertTrue(fixture.served(newcomer, 2, "newcomer"))
+    }
+
+    // a peer that goes quiet and comes back has not saved up turns
+    func testAnAccountThatStayedAwayGainsNoBacklog() {
+        let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
+        fixture.server.ledger.setServingPriority(gib, for: fixture.clients[1].peer)
+        fixture.server.ledger.setServingPriority(gib, for: fixture.clients[2].peer)
+        _ = fixture.fetch(0, "holder")
+        for index in 0..<10 { _ = fixture.fetch(1, "busy-\(index)") }
+        for _ in 0..<6 { fixture.sim.releaseNextRead(fixture.server) }
+        // Client 2 was absent for six Volumes; from here the two alternate.
+        for index in 0..<3 { _ = fixture.fetch(2, "back-\(index)") }
+        let order = fixture.drain()
+        XCTAssertEqual(order.filter { $0.hasPrefix("back") }.count, 3)
+        XCTAssertEqual(Set(order.prefix(6).map { $0.prefix(4) }).count, 2)
+        XCTAssertEqual(order.prefix(6).filter { $0.hasPrefix("back") }.count, 3, "\(order)")
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // equal credit buys equal bytes, not equal numbers of Volumes
+    func testWeightsShareBytesNotVolumes() {
+        let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
+        for client in [1, 2] { fixture.server.ledger.setServingPriority(gib, for: fixture.clients[client].peer) }
+        _ = fixture.fetch(0, "holder")
+        for index in 0..<4 {
+            let root = "large-\(index)"
+            fixture.server.volumes[root] = [ContentEntry(cid: root, data: Data(count: 4_000))]
+            _ = fixture.sim.fetchVolume(root, from: fixture.server, on: fixture.clients[1])
+        }
+        fixture.sim.runHoldingReads(fixture.server)
+        for index in 0..<20 { _ = fixture.fetch(2, "small-\(index)") }
+        let order = fixture.drain()
+        XCTAssertEqual(order.count, 24)
+        // A large Volume is some forty small ones: after its first, the
+        // other peer's twenty all go before its second.
+        XCTAssertLessThanOrEqual(order.prefix(21).filter { $0.hasPrefix("large") }.count, 2, "\(order)")
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // MARK: - Shares, the rest and the application's own turns
+
+    // files with a share are served by the share's weight, whoever asks
+    func testSharedFilesAreServedByTheirShareWhoeverAsks() {
+        let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
+        let paid = (0..<12).map { "paid-\($0)" }
+        fixture.share("app", weight: 3, paid)
+        _ = fixture.fetch(0, "holder")
+        // Two strangers ask: one for the app's files, one for files nobody weighted.
+        for root in paid { _ = fixture.fetch(1, root) }
+        for index in 0..<4 { _ = fixture.fetch(2, "free-\(index)") }
+        let order = fixture.drain()
+        // Three of the app's Volumes to each one of the rest's.
+        let free = order.indices.filter { order[$0].hasPrefix("free") }
+        XCTAssertEqual(free.count, 4)
+        for (earlier, later) in zip(free, free.dropFirst()) {
+            XCTAssertTrue((2...4).contains(later - earlier - 1), "\(order)")
+        }
+        XCTAssertGreaterThan(fixture.server.core.servingShares["app"]?.servedBytes ?? 0, 0)
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // what a share served is not taken from the standing of the peer that asked
+    func testAShareSparesTheAskingPeersStanding() {
+        let fixture = ServingFixture(clients: 2, maxConcurrentContentRequests: 1)
+        fixture.server.ledger.setStanding(1_000_000, for: fixture.clients[1].peer)
+        fixture.share("app", weight: 1, ["paid"])
+        _ = fixture.fetch(0, "holder")
+        let paid = fixture.fetch(1, "paid")
+        _ = fixture.drain()
+        XCTAssertTrue(fixture.served(paid, 1, "paid"))
+        XCTAssertEqual(fixture.server.ledger.standing(for: fixture.clients[1].peer), 1_000_000)
+        let own = fixture.fetch(1, "own")
+        fixture.open()
+        XCTAssertTrue(fixture.served(own, 1, "own"))
+        XCTAssertLessThan(fixture.server.ledger.standing(for: fixture.clients[1].peer), 1_000_000)
+    }
+
+    // however many peers without credit ask, together they weigh what one does
+    func testManyNewIdentitiesWeighWhatOneDoes() {
+        let fixture = ServingFixture(clients: 7, maxConcurrentContentRequests: 1)
+        fixture.server.ledger.setServingPriority(gib, for: fixture.clients[1].peer)
+        _ = fixture.fetch(0, "holder")
+        for index in 0..<20 { _ = fixture.fetch(1, "s1-\(index)") }
+        for stranger in 2..<7 {
+            for index in 0..<8 { _ = fixture.fetch(stranger, "s\(stranger)-\(index)") }
+        }
+        let order = fixture.drain()
+        // While the credited peer still waits, it has every other Volume
+        // against five identities, and those five take turns.
+        let contested = order.prefix(40)
+        XCTAssertTrue((19...21).contains(contested.filter { $0.hasPrefix("s1-") }.count), "\(order)")
+        for stranger in 2..<7 {
+            XCTAssertTrue(
+                (3...5).contains(contested.filter { $0.hasPrefix("s\(stranger)-") }.count), "\(order)")
+        }
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // standing that is too little to help does not rank a peer behind strangers
+    func testLittleStandingIsNeverWorseThanNone() {
+        let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
+        fixture.server.ledger.setServingPriority(1_024, for: fixture.clients[1].peer)
+        _ = fixture.fetch(0, "holder")
+        for index in 0..<6 { _ = fixture.fetch(1, "little-\(index)") }
+        for index in 0..<6 { _ = fixture.fetch(2, "none-\(index)") }
+        let order = fixture.drain()
+        XCTAssertGreaterThanOrEqual(order.prefix(6).filter { $0.hasPrefix("little") }.count, 3, "\(order)")
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // a share taken away while requests wait leaves them served with the rest
+    func testRemovedShareIsServedWithTheRest() {
+        let fixture = ServingFixture(clients: 2, maxConcurrentContentRequests: 1)
+        fixture.share("app", weight: 5, ["paid-0", "paid-1"])
+        _ = fixture.fetch(0, "holder")
+        let fetches = (0..<2).map { fixture.fetch(1, "paid-\($0)") }
+        fixture.share("app", weight: 0, [])
+        XCTAssertNil(fixture.server.core.servingShares["app"])
+        _ = fixture.drain()
+        for (index, fetch) in fetches.enumerated() { XCTAssertTrue(fixture.served(fetch, 1, "paid-\(index)")) }
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // the application's own serving waits in the same queue, by the same weights
+    func testApplicationTurnsShareTheQueue() {
+        let fixture = ServingFixture(clients: 2, maxConcurrentContentRequests: 1)
+        fixture.share("app", weight: 3, ["page"])
+        _ = fixture.fetch(0, "holder")
+        for index in 0..<4 { _ = fixture.fetch(1, "peer-\(index)") }
+        let turns = (0..<6).map { _ in fixture.turn("page") }
+        XCTAssertEqual(fixture.waiting, 10)
+        XCTAssertTrue(turns.allSatisfy { fixture.sim.result(of: $0, on: fixture.server) == nil })
+
+        // Free the slot one Volume at a time; a turn is given back with its bytes.
+        var order: [String] = []
+        fixture.sim.releaseNextRead(fixture.server)
+        while order.count < 10 {
+            if let turn = turns.first(where: {
+                fixture.sim.result(of: $0, on: fixture.server) == .flag(true)
+                    && fixture.server.core.servingTurns.contains($0)
+            }) {
+                order.append("page")
+                fixture.finish(turn, bytes: 25)
+            } else {
+                order.append("peer")
+                fixture.sim.releaseNextRead(fixture.server)
+            }
+        }
+        // Three pages to each peer Volume while both wait.
+        XCTAssertEqual(order.prefix(8).filter { $0 == "page" }.count, 6, "\(order)")
+        XCTAssertEqual(fixture.server.core.servingShares["app"]?.servedBytes, 150)
+        fixture.open()
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // a turn nobody waits for any more leaves the queue; a stopped node answers no
+    func testCancelledAndStoppedTurns() {
+        let fixture = ServingFixture(clients: 1, maxConcurrentContentRequests: 1)
+        _ = fixture.fetch(0, "holder")
+        let gone = fixture.turn("page")
+        let kept = fixture.turn("page")
+        XCTAssertEqual(fixture.waiting, 2)
+        fixture.sim.cancel(gone, on: fixture.server)
+        XCTAssertEqual(fixture.waiting, 1)
+        XCTAssertEqual(fixture.sim.result(of: gone, on: fixture.server), .flag(false))
+        fixture.sim.stop(fixture.server)
+        XCTAssertEqual(fixture.sim.result(of: kept, on: fixture.server), .flag(false))
+        XCTAssertEqual(fixture.waiting, 0)
+        fixture.open()
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // a turn that is never given back holds its slot only as long as a request may take
+    func testATurnNotGivenBackLapses() {
+        let sim = Simulation()
+        let server = sim.node(requestTimeout: .seconds(15), maxConcurrentContentRequests: 1)
+        sim.send(.command(.setServingShare(name: "app", weight: 1, roots: ["page"])), to: server)
+        let first = sim.request(.takeServingTurn(rootCID: "page", requester: "first"), on: server)
+        sim.send(.command(.finishServingTurn(first, bytes: 100)), to: server)
+        let slow = sim.request(.takeServingTurn(rootCID: "page", requester: "slow"), on: server)
+        XCTAssertEqual(sim.result(of: slow, on: server), .flag(true))
+        let next = sim.request(.takeServingTurn(rootCID: "page", requester: "next"), on: server)
+        sim.run(for: .seconds(14))
+        XCTAssertNil(sim.result(of: next, on: server))
+        sim.run(for: .seconds(2))
+        XCTAssertEqual(sim.result(of: next, on: server), .flag(true))
+        // It is counted as a Volume of the usual size, not as nothing.
+        XCTAssertEqual(server.core.servingShares["app"]?.servedBytes, 200)
+        // Given back late, it changes nothing.
+        sim.send(.command(.finishServingTurn(slow, bytes: 10)), to: server)
+        XCTAssertEqual(server.core.diagnostics.servingSlotsHeld, 1)
+        sim.send(.command(.finishServingTurn(next, bytes: 10)), to: server)
+        XCTAssertServingIdle(server)
+    }
+
+    // with slots to spare, a rate alone makes weights count: slots are
+    // granted one Volume's time apart, heaviest account first
+    func testARateSharesByWeightWithSlotsToSpare() {
+        let fixture = ServingFixture(clients: 1, servingBytesPerSecond: 1_000)
+        fixture.server.stallsStorage = false
+        fixture.share("app", weight: 3, ["paid"])
+        let first = fixture.sim.request(.takeServingTurn(rootCID: "paid", requester: "v"), on: fixture.server)
+        fixture.sim.send(.command(.finishServingTurn(first, bytes: 100)), to: fixture.server)
+        var waiting: [RequestID: String] = [:]
+        for index in 0..<24 {
+            let root = index % 2 == 0 ? "free" : "paid"
+            waiting[fixture.sim.request(
+                .takeServingTurn(rootCID: root, requester: "v\(index)"), on: fixture.server)] = root
+        }
+        XCTAssertEqual(fixture.waiting, 24)
+        var order: [String] = []
+        while !waiting.isEmpty {
+            XCTAssertTrue(fixture.sim.run(
+                until: { waiting.keys.contains { fixture.sim.result(of: $0, on: fixture.server) != nil } },
+                timeout: .seconds(5)))
+            for turn in waiting.keys.sorted(by: { $0.rawValue < $1.rawValue })
+            where fixture.sim.result(of: turn, on: fixture.server) != nil {
+                order.append(waiting.removeValue(forKey: turn) ?? "")
+                fixture.sim.send(.command(.finishServingTurn(turn, bytes: 100)), to: fixture.server)
+            }
+        }
+        XCTAssertEqual(order.prefix(16).filter { $0 == "paid" }.count, 12, "\(order)")
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // with a rate set, serving takes at least as long as the bytes need
+    func testServingKeepsToItsRate() {
+        let fixture = ServingFixture(clients: 1, servingBytesPerSecond: 100)
+        fixture.server.stallsStorage = false
+        let start = fixture.sim.now
+        var turns = 0
+        // Ten turns of 100 bytes at 100 bytes a second.
+        for _ in 0..<10 {
+            let turn = fixture.sim.request(
+                .takeServingTurn(rootCID: "page", requester: "visitor"), on: fixture.server)
+            XCTAssertTrue(fixture.sim.run(
+                until: { fixture.sim.result(of: turn, on: fixture.server) != nil }, timeout: .seconds(30)))
+            XCTAssertEqual(fixture.sim.result(of: turn, on: fixture.server), .flag(true))
+            fixture.sim.send(.command(.finishServingTurn(turn, bytes: 100)), to: fixture.server)
+            turns += 1
+        }
+        // The tenth turn starts once the first nine are paid for.
+        let elapsed = fixture.sim.now - start
+        XCTAssertGreaterThanOrEqual(elapsed, .seconds(9))
+        XCTAssertLessThan(elapsed, .seconds(10))
+        XCTAssertEqual(turns, 10)
+        fixture.sim.run(for: .seconds(2))
+        XCTAssertServingIdle(fixture.server)
     }
 
     // the serving slot total must be positive
     func testConfigurationValidation() throws {
         let key = Simulation().signingKey(index: 0)
-        func config(concurrent: Int) -> IvyConfig {
-            IvyConfig(signingKey: key, listenPort: 0, maxConcurrentContentRequests: concurrent)
+        func config(
+            concurrent: Int = 1, rate: Double = 0, perGiB: Double = 1, rest: Double = 1
+        ) -> IvyConfig {
+            IvyConfig(
+                signingKey: key, listenPort: 0, maxConcurrentContentRequests: concurrent,
+                servingBytesPerSecond: rate, servingWeightPerGiB: perGiB, servingRestWeight: rest)
         }
         XCTAssertThrowsError(try config(concurrent: 0).validate())
         XCTAssertNoThrow(try config(concurrent: 1).validate())
+        XCTAssertThrowsError(try config(rate: -1).validate())
+        XCTAssertThrowsError(try config(perGiB: -1).validate())
+        XCTAssertThrowsError(try config(perGiB: .infinity).validate())
+        XCTAssertThrowsError(try config(rest: 0).validate())
+        XCTAssertNoThrow(try config(rate: 1_000_000, perGiB: 0, rest: 0.5).validate())
     }
 
     // a deep queue from one peer is admitted and served in arrival order
@@ -354,7 +619,7 @@ final class ServingQueueSimulationTests: XCTestCase {
         sim.runHoldingReads(server)
         XCTAssertEqual(server.core.diagnostics.servingRequestsWaiting, 5_000)
         XCTAssertEqual(server.core.diagnostics.servingSlotsHeld, 1)
-        XCTAssertEqual(server.core.waitingServingPeers.count, 1)
+        XCTAssertEqual(server.core.waitingServingAccounts.count, 1)
 
         sim.releaseStorage(server)
         sim.run(until: { server.core.serving.isEmpty }, timeout: .seconds(600))
@@ -367,24 +632,6 @@ final class ServingQueueSimulationTests: XCTestCase {
     }
 
     // MARK: - Beyond the reference suite
-
-    func testServingWeightIsOnePlusLogOfCreditInKiB() {
-        let sim = Simulation()
-        let server = sim.node()
-        let peers = (0..<5).map { _ in sim.node(start: false).peer }
-        let credits: [Double] = [0, 1_024, 1_048_576, 1_073_741_824, -500]
-        for (peer, credit) in zip(peers, credits) { server.ledger.setServingPriority(credit, for: peer) }
-        let weights = peers.map { server.core.servingWeight(of: $0) }
-        XCTAssertEqual(weights[0], 1)
-        XCTAssertEqual(weights[1], 2)
-        XCTAssertEqual(weights[2], 1 + log2(1_025), accuracy: 1e-12)
-        XCTAssertEqual(weights[2], 11, accuracy: 0.01)
-        XCTAssertEqual(weights[3], 21, accuracy: 0.01)
-        // Negative credit is no credit, not a share below a stranger's.
-        XCTAssertEqual(weights[4], 1)
-        // A peer the ledger has never heard of.
-        XCTAssertEqual(server.core.servingWeight(of: sim.node(start: false).peer), 1)
-    }
 
     // A duplicate (same peer, session, request ID) is refused while the
     // first is waiting, while it is being served, and not afterwards.
@@ -439,38 +686,31 @@ final class ServingQueueSimulationTests: XCTestCase {
         XCTAssertServingIdle(server)
     }
 
-    // A peer that keeps waiting keeps its pass: asking again while it waits
+    // A peer that keeps waiting keeps its place: asking again while it waits
     // does not move it ahead of a peer already waiting.
-    func testWaitingPeerKeepsItsPassWhenItAsksAgain() {
+    func testWaitingPeerKeepsItsPlaceWhenItAsksAgain() {
         let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
         _ = fixture.fetch(0, "holder")
         _ = fixture.fetch(1, "a-0")
         _ = fixture.fetch(2, "b-0")
-        let pass = fixture.server.core.waitingServingPeers[fixture.clients[1].peer]?.pass
-        XCTAssertEqual(pass, 1)
         for index in 1..<5 { _ = fixture.fetch(1, "a-\(index)") }
-        XCTAssertEqual(fixture.server.core.waitingServingPeers[fixture.clients[1].peer]?.pass, pass)
-        XCTAssertEqual(fixture.server.core.waitingServingPeers[fixture.clients[1].peer]?.count, 5)
         fixture.open()
-        // Equal weights: the two peers alternate while both wait.
+        // Neither has credit: the two take turns while both wait.
         XCTAssertEqual(
             fixture.server.volumeReads,
             ["holder", "a-0", "b-0", "a-1", "a-2", "a-3", "a-4"])
         XCTAssertServingIdle(fixture.server)
     }
 
-    // A peer that joins the queue late starts one stride past the virtual
-    // time, not at zero: it cannot claim the slots it did not wait for.
-    func testLateJoinerStartsAtTheVirtualTime() {
+    // A peer that joins the queue late takes turns from there on: it cannot
+    // claim the slots it did not wait for.
+    func testLateJoinerStartsWhereTheQueueIs() {
         let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
         _ = fixture.fetch(0, "holder")
         for index in 0..<10 { _ = fixture.fetch(1, "early-\(index)") }
         for _ in 0..<6 { fixture.sim.releaseNextRead(fixture.server) }
-        // Six grants to a weight-1 peer: the virtual time stands at 6.
-        XCTAssertEqual(fixture.server.core.servingVirtualTime, 6)
         _ = fixture.fetch(2, "late-0")
         _ = fixture.fetch(2, "late-1")
-        XCTAssertEqual(fixture.server.core.waitingServingPeers[fixture.clients[2].peer]?.pass, 7)
         fixture.open()
         XCTAssertEqual(
             Array(fixture.server.volumeReads.dropFirst(7)),
@@ -543,9 +783,10 @@ final class ServingQueueSimulationTests: XCTestCase {
 
     // MARK: - Property: shares follow weights, and everyone is served
 
-    /// Many peers with random credit and random backlogs contend for a few
-    /// slots. While every peer still has requests waiting, each peer's share
-    /// of the grants tracks its weight to within stride scheduling's bound;
+    /// Many peers with random credit and random backlogs of equal Volumes
+    /// contend for a few slots. While every peer still has requests waiting,
+    /// each peer's share of the grants tracks its credit, in direct
+    /// proportion, to within one Volume;
     /// each peer's own requests are granted in arrival order; the virtual
     /// time never moves backwards; and every request is served in the end.
     func testWeightedSharesConvergeAndEveryRequestIsServed() {
@@ -559,14 +800,14 @@ final class ServingQueueSimulationTests: XCTestCase {
             let peerCount = Int.random(in: 3...9, using: &random)
             let peers = (1...peerCount).map { ServingRawPeer(sim, to: server, index: $0) }
             var counts: [Int] = []
+            var weights: [Double] = []
             for peer in peers {
-                // A third of the peers are strangers; the rest hold up to 1 GiB of credit.
-                let credit = Int.random(in: 0..<3, using: &random) == 0
-                    ? 0 : pow(2, Double.random(in: 0...30, using: &random))
+                // Between 1 GiB and 16 GiB of credit.
+                let credit = pow(2, Double.random(in: 30...34, using: &random))
+                weights.append(credit)
                 server.ledger.setServingPriority(credit, for: peer.peer)
                 counts.append(Int.random(in: 20...120, using: &random))
             }
-            let weights = peers.map { server.core.servingWeight(of: $0.peer) }
             let totalWeight = weights.reduce(0, +)
 
             // Every slot is busy, then every peer queues its backlog, interleaved.
@@ -603,9 +844,9 @@ final class ServingQueueSimulationTests: XCTestCase {
             let grants = server.volumeAuthorizationPeers.compactMap { indexOf[$0] }
             XCTAssertEqual(grants.count, total, "seed \(seed)")
 
-            // While all peers wait, peer i has had floor(t * w_i) grants at
-            // virtual time t, so after N grants its count is within
-            // (-1, n * w_i / W) of its exact share N * w_i / W.
+            // While all peers wait, peer i has had t * w_i grants, give or
+            // take one, when the queue stands at t; so after N grants its
+            // count is within (-n * w_i / W, 1) of its share N * w_i / W.
             var granted = [Int](repeating: 0, count: peerCount)
             for (position, index) in grants.enumerated() {
                 granted[index] += 1
@@ -613,10 +854,10 @@ final class ServingQueueSimulationTests: XCTestCase {
                 for other in peers.indices {
                     let share = n * weights[other] / totalWeight
                     let error = Double(granted[other]) - share
-                    XCTAssertGreaterThan(error, -1 - 1e-9, "seed \(seed) grant \(position) peer \(other)")
-                    XCTAssertLessThan(
-                        error, Double(peerCount) * weights[other] / totalWeight + 1e-9,
+                    XCTAssertGreaterThan(
+                        error, -Double(peerCount) * weights[other] / totalWeight - 1e-6,
                         "seed \(seed) grant \(position) peer \(other)")
+                    XCTAssertLessThan(error, 1 + 1e-6, "seed \(seed) grant \(position) peer \(other)")
                 }
                 // Past the first exhausted backlog the remaining peers split its share.
                 if granted[index] == counts[index] { break }

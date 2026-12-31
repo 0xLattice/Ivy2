@@ -63,6 +63,14 @@ public struct IvyConfig: Sendable {
     /// free slot goes to whoever asks; with none free a request waits, and
     /// freed slots are shared among the waiting peers by weight.
     public let maxConcurrentContentRequests: Int
+    /// Volume bytes this node serves each second, to everyone combined;
+    /// 0 for no limit.
+    public let servingBytesPerSecond: Double
+    /// What each GiB of a peer's standing weighs in contended serving, in
+    /// the unit the operator weights shares in. 0 gives standing no weight.
+    public let servingWeightPerGiB: Double
+    /// What every request with no share and no standing weighs together.
+    public let servingRestWeight: Double
     /// Volume requests this node keeps in flight to one peer. A fetch asks
     /// one peer at a time, least loaded first, and waits rather than exceed
     /// this - so a syncing node spreads its requests instead of piling them
@@ -115,6 +123,9 @@ public struct IvyConfig: Sendable {
         maxPendingRequests: Int = 4_096,
         maxWaitersPerRequest: Int = 64,
         maxConcurrentContentRequests: Int = 64,
+        servingBytesPerSecond: Double = 0,
+        servingWeightPerGiB: Double = 1,
+        servingRestWeight: Double = 1,
         maxOutstandingVolumeRequestsPerPeer: Int = 16,
         maxInboundBufferedBytes: Int = IvyConfig.defaultMaxInboundBufferedBytes,
         minPeerKeyBits: Int = 0,
@@ -154,6 +165,9 @@ public struct IvyConfig: Sendable {
         self.maxPendingRequests = maxPendingRequests
         self.maxWaitersPerRequest = maxWaitersPerRequest
         self.maxConcurrentContentRequests = maxConcurrentContentRequests
+        self.servingBytesPerSecond = servingBytesPerSecond
+        self.servingWeightPerGiB = servingWeightPerGiB
+        self.servingRestWeight = servingRestWeight
         self.maxOutstandingVolumeRequestsPerPeer = maxOutstandingVolumeRequestsPerPeer
         self.maxInboundBufferedBytes = maxInboundBufferedBytes
         self.minPeerKeyBits = minPeerKeyBits
@@ -176,6 +190,13 @@ public struct IvyConfig: Sendable {
               maxConcurrentContentRequests > 0,
               maxContentCandidates > 0 else {
             throw IvyModeError.invalidConfiguration("capacity limits must be positive")
+        }
+        guard servingBytesPerSecond.isFinite, servingBytesPerSecond >= 0,
+              servingWeightPerGiB.isFinite, servingWeightPerGiB >= 0,
+              servingRestWeight.isFinite, servingRestWeight > 0 else {
+            throw IvyModeError.invalidConfiguration(
+                "the serving rate and the weight of standing cannot be negative, "
+                    + "and the weight of the rest must be positive")
         }
         guard maxOutstandingVolumeRequestsPerPeer > 0 else {
             throw IvyModeError.invalidConfiguration(
