@@ -215,8 +215,8 @@ public actor Ivy {
     }
 
     /// A request whose answer may take time. Cancelling the caller cancels it.
-    private func await(_ request: Request) async -> RequestResult {
-        let id = makeRequestID()
+    private func await(_ request: Request, id: RequestID? = nil) async -> RequestResult {
+        let id = id ?? makeRequestID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 waiters[id] = continuation
@@ -522,6 +522,38 @@ public actor Ivy {
         guard case .volumeBundle(let response) = await self.await(
             .fetchVolumeBundle(rootCID: rootCID, from: peers)) else { return .empty }
         return response
+    }
+
+    // MARK: - Serving
+
+    /// Weights `roots` as one account in contended serving, under a name the
+    /// application chooses: requests for them are charged to it, whoever
+    /// asks. Setting a name again replaces its weight and roots.
+    public func setServingShare(name: String, weight: Double, roots: [String]) {
+        apply(.command(.setServingShare(name: name, weight: weight, roots: roots)))
+    }
+
+    public func removeServingShare(name: String) {
+        apply(.command(.setServingShare(name: name, weight: 0, roots: [])))
+    }
+
+    public var servingShares: [String: ServingShare] { core.servingShares }
+
+    /// Waits with every peer's request for a slot to serve `rootCID` some
+    /// other way (over HTTP, say), so all serving of verified data shares
+    /// one queue. Nil when the caller is cancelled or the node stops; a turn
+    /// is given back with `finishServingTurn`, and lapses by itself after
+    /// `requestTimeout`.
+    public func takeServingTurn(rootCID: String, requester: String) async -> ServingTurn? {
+        let id = makeRequestID()
+        guard case .flag(true) = await self.await(
+            .takeServingTurn(rootCID: rootCID, requester: requester), id: id) else { return nil }
+        return ServingTurn(id: id)
+    }
+
+    /// Gives the turn's slot back and counts the Volume `bytes` served.
+    public func finishServingTurn(_ turn: ServingTurn, bytes: Int) {
+        apply(.command(.finishServingTurn(turn.id, bytes: bytes)))
     }
 
     public func reportDeficientContent(rootCID: String, servedBy peer: PeerID) {

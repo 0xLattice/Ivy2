@@ -29,6 +29,12 @@ public struct RequestID: Hashable, Sendable, CustomStringConvertible {
     public var description: String { "req#\(rawValue)" }
 }
 
+/// A slot held to serve one Volume outside Ivy (`Ivy.takeServingTurn`).
+public struct ServingTurn: Sendable, Hashable {
+    public let id: RequestID
+    public init(id: RequestID) { self.id = id }
+}
+
 /// Work the core hands to the shell; answered by exactly one `jobFinished`,
 /// even after `cancelJob`.
 public struct JobID: Hashable, Sendable, CustomStringConvertible {
@@ -104,6 +110,11 @@ public enum Request: Sendable, Equatable {
     case discoverProviderAddresses(rootCID: String)
     case recycleSession(AuthenticatedPeer)
     case disconnectSession(AuthenticatedPeer)
+    /// Waits with every other request for a slot to serve `rootCID` outside
+    /// Ivy; true once the slot is held, until `finishServingTurn` or for
+    /// `requestTimeout`, whichever is sooner. Within an
+    /// account, requesters take turns by `requester`.
+    case takeServingTurn(rootCID: String, requester: String)
 }
 
 /// Application input that has no answer.
@@ -116,6 +127,12 @@ public enum Command: Sendable, Equatable {
     /// announcement not yet sent. Records already sent expire on their own.
     case stopProviding(rootCID: String)
     case reportDeficientContent(rootCID: String, servedBy: PeerID)
+    /// Weights the roots as one account, named by the application; a weight
+    /// that is not positive removes it.
+    case setServingShare(name: String, weight: Double, roots: [String])
+    /// Gives back the slot of a granted `takeServingTurn` and counts the
+    /// Volume bytes served under it.
+    case finishServingTurn(RequestID, bytes: Int)
     /// Whether the shell has a content source to run jobs against.
     case setContentSource(Bool)
     /// Whether a connected peer is known to relay, and so may be asked for a

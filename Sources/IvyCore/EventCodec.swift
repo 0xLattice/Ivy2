@@ -319,6 +319,10 @@ struct CodecWriter {
         case .discoverProviderAddresses(let rootCID):
             uint8(15)
             string(rootCID)
+        case let .takeServingTurn(rootCID, requester):
+            uint8(16)
+            string(rootCID)
+            string(requester)
         }
     }
 
@@ -358,6 +362,15 @@ struct CodecWriter {
         case .setAutoRelay(let enabled):
             uint8(9)
             bool(enabled)
+        case let .setServingShare(name, weight, roots):
+            uint8(10)
+            string(name)
+            uint64(weight.bitPattern)
+            list(roots) { $0.string($1) }
+        case let .finishServingTurn(request, bytes):
+            uint8(11)
+            uint64(request.rawValue)
+            int64(Int64(bytes))
         }
     }
 
@@ -758,6 +771,8 @@ struct CodecReader {
                 maximumEntries: try size())
         case 15:
             return .discoverProviderAddresses(rootCID: try string())
+        case 16:
+            return .takeServingTurn(rootCID: try string(), requester: try string())
         default:
             throw Malformed()
         }
@@ -786,6 +801,13 @@ struct CodecReader {
             return .setWebAddresses(try list { try $0.webAddress() })
         case 9:
             return .setAutoRelay(try bool())
+        case 10:
+            return .setServingShare(
+                name: try string(),
+                weight: Double(bitPattern: try uint64()),
+                roots: try list { try $0.string() })
+        case 11:
+            return .finishServingTurn(RequestID(try uint64()), bytes: try size())
         default:
             throw Malformed()
         }

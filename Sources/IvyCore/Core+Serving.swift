@@ -5,60 +5,11 @@ import Foundation
 #endif
 import Tally
 
-// `log2`, which Foundation would otherwise re-export.
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#elseif canImport(Musl)
-import Musl
-#elseif canImport(WASILibc)
-import WASILibc
-#endif
-
 /// One Volume or bundle request a peer made on one session.
 struct InboundContentRequest: Hashable, Sendable {
     let peer: PeerID
     let link: LinkID
     let requestID: UInt64
-}
-
-/// A peer with requests waiting for a serving slot.
-struct WaitingServingPeer: Sendable {
-    var pass: Double
-    /// Waiting tickets in arrival order, from `head`; granted ones before it
-    /// are dropped in batches so a deep queue is not shifted on every grant.
-    private var tickets: [(request: InboundContentRequest, arrival: UInt64)] = []
-    private var head = 0
-
-    init(pass: Double) {
-        self.pass = pass
-    }
-
-    var first: (request: InboundContentRequest, arrival: UInt64)? {
-        head < tickets.count ? tickets[head] : nil
-    }
-
-    var isEmpty: Bool { head == tickets.count }
-    var count: Int { tickets.count - head }
-
-    mutating func append(_ request: InboundContentRequest, arrival: UInt64) {
-        tickets.append((request, arrival))
-    }
-
-    mutating func remove(_ request: InboundContentRequest) {
-        if first?.request == request {
-            head += 1
-            if head >= 64, head * 2 >= tickets.count {
-                tickets.removeFirst(head)
-                head = 0
-            }
-        } else {
-            tickets.removeFirst(head)
-            head = 0
-            tickets.removeAll { $0.request == request }
-        }
-    }
 }
 
 /// What a job that outlived its request still holds. A storage callback
@@ -161,93 +112,9 @@ extension IvyCore {
         case .abandoned(let hold):
             if hold.localSlot { activeLocalContentRequestCount -= 1 }
             if hold.servingVolumeBytes > 0 { releaseServingVolumeBytes(hold.servingVolumeBytes) }
-            if let slot = hold.servingSlot { servingContentRequests.remove(slot) }
+            if let slot = hold.servingSlot { releaseServingSlot(.session(slot)) }
             dispatchServingSlots()
         }
-    }
-
-    // MARK: - The serving queue
-
-    /// A peer's share of contended serving: 1 plus log2(1 + standing / 1 KiB),
-    /// where standing is the bytes the peer paid for or served this node
-    /// verified, less the Volume bytes this node served it
-    /// (`PeerLedger.servingPriority`). Logarithmic, so standing multiplies a
-    /// peer's share (1 MiB ≈ 11×, 1 GiB ≈ 21×) without reducing a peer with
-    /// none to a negligible one.
-    func servingWeight(of peer: PeerID) -> Double {
-        1 + log2(1 + max(0, ledger.servingPriority(for: peer)) / 1_024)
-    }
-
-    var hasFreeServingSlot: Bool {
-        servingContentRequests.count + activeLocalContentRequestCount
-            < config.maxConcurrentContentRequests
-    }
-
-    /// Admits a request to be served, now or once a slot frees. True when
-    /// it holds a slot already.
-    ///
-    /// With a free slot and nobody waiting, the request is served at once in
-    /// arrival order, whoever asks: one peer alone may hold every slot. Under
-    /// pressure it waits, and freed slots are shared among the waiting peers
-    /// in proportion to their weight (see `servingWeight`): peers with standing
-    /// get proportionally more, and a peer with none, such as a node syncing
-    /// from scratch, always advances. A
-    /// request is never refused for load, and `requestTimeout` does not run
-    /// while it waits. Local reads take any free slot without queueing: the
-    /// node's own needs come first.
-    private mutating func takeServingSlotOrWait(_ request: InboundContentRequest) -> Bool {
-        if servingTickets.isEmpty, hasFreeServingSlot {
-            servingContentRequests.insert(request)
-            return true
-        }
-        nextServingTicketArrival &+= 1
-        servingTickets[request] = nextServingTicketArrival
-        // Stride scheduling: a peer that starts waiting begins one stride
-        // ahead of the virtual time and keeps its pass while it waits, so
-        // re-joining cannot jump the peers already waiting.
-        var peer = waitingServingPeers[request.peer]
-            ?? WaitingServingPeer(pass: servingVirtualTime + 1 / servingWeight(of: request.peer))
-        peer.append(request, arrival: nextServingTicketArrival)
-        waitingServingPeers[request.peer] = peer
-        return false
-    }
-
-    private mutating func removeServingTicket(_ request: InboundContentRequest) {
-        guard servingTickets.removeValue(forKey: request) != nil,
-              var peer = waitingServingPeers[request.peer] else { return }
-        peer.remove(request)
-        waitingServingPeers[request.peer] = peer.isEmpty ? nil : peer
-    }
-
-    /// Hands freed slots to waiting requests by stride scheduling: the
-    /// waiting peer with the lowest pass is served next (the older request
-    /// among equals) and its pass advances by 1 / weight, so each waiting
-    /// peer's share of slots is proportional to its weight.
-    mutating func dispatchServingSlots() {
-        var granted: [InboundContentRequest] = []
-        while hasFreeServingSlot, !servingTickets.isEmpty {
-            var chosen: (ticket: (request: InboundContentRequest, arrival: UInt64), pass: Double)?
-            for waiting in waitingServingPeers.values {
-                guard let ticket = waiting.first else { continue }
-                if let current = chosen,
-                   waiting.pass > current.pass
-                    || (waiting.pass == current.pass && ticket.arrival > current.ticket.arrival) {
-                    continue
-                }
-                chosen = (ticket, waiting.pass)
-            }
-            guard let next = chosen else { break }
-            let peer = next.ticket.request.peer
-            // Virtual time never moves backwards, or peers joining after it
-            // would start below those already waiting.
-            servingVirtualTime = max(servingVirtualTime, next.pass)
-            let stride = 1 / servingWeight(of: peer)
-            waitingServingPeers[peer]?.pass = next.pass + stride
-            removeServingTicket(next.ticket.request)
-            servingContentRequests.insert(next.ticket.request)
-            granted.append(next.ticket.request)
-        }
-        for request in granted { servingSlotGranted(request) }
     }
 
     // MARK: - Admission
@@ -274,12 +141,20 @@ extension IvyCore {
 
     private mutating func admit(_ entry: ServingRequest) {
         serving[entry.request] = entry
-        if takeServingSlotOrWait(entry.request) { servingSlotGranted(entry.request) }
+        if takeServingSlot(entry.request) { servingSlotGranted(entry.request) }
+    }
+
+    /// Queues the request's current Volume with everything else being served.
+    private mutating func takeServingSlot(_ request: InboundContentRequest) -> Bool {
+        guard let entry = serving[request] else { return false }
+        return takeServingSlotOrWait(
+            .session(request), root: entry.volumeRoot, peer: request.peer,
+            requester: request.peer.publicKey)
     }
 
     // MARK: - Steps
 
-    private mutating func servingSlotGranted(_ request: InboundContentRequest) {
+    mutating func servingSlotGranted(_ request: InboundContentRequest) {
         guard let entry = serving[request] else { return }
         guard isCurrent(entry.ref) else { return endServing(request) }
         switch entry.kind {
@@ -418,7 +293,7 @@ extension IvyCore {
                 payload: Data(entry.archive[(base + start)..<(base + end)]))
             switch enqueue(chunk, on: entry.ref) {
             case .enqueued:
-                ledger.recordServed(peer: request.peer, bytes: end - start)
+                recordServed(.session(request), bytes: end - start)
                 serving[request]?.chunkIndex += 1
             case .backpressured:
                 guard awaitWritable(entry.ref.link, .serving(request)) else {
@@ -462,10 +337,10 @@ extension IvyCore {
         // Between two Volumes the request gives up its serving slot and
         // queues for the next, so a bundle takes no more of a contended
         // server than the same Volumes requested one at a time.
-        servingContentRequests.remove(request)
+        releaseServingSlot(.session(request))
         dispatchServingSlots()
         guard serving[request] != nil else { return }
-        if takeServingSlotOrWait(request) { servingSlotGranted(request) }
+        if takeServingSlot(request) { servingSlotGranted(request) }
     }
 
     private mutating func sendBundleEnd(_ request: InboundContentRequest) {
@@ -522,7 +397,7 @@ extension IvyCore {
     private mutating func endServing(_ request: InboundContentRequest) {
         guard let entry = serving.removeValue(forKey: request) else { return }
         timers.cancel(.serving(request))
-        removeServingTicket(request)
+        removeServingTicket(.session(request))
         servingVolumeReadWaiters.removeAll { $0 == request }
         if entry.phase == .sending {
             removeWritabilityWaiter(.serving(request))
@@ -538,7 +413,7 @@ extension IvyCore {
             break
         }
         releaseServingVolumeBytes(entry.heldBytes)
-        if servingContentRequests.remove(request) != nil { dispatchServingSlots() }
+        if releaseServingSlot(.session(request)) { dispatchServingSlots() }
     }
 
     /// `requestTimeout` passed while the request held its capacity.
@@ -562,8 +437,7 @@ extension IvyCore {
 
     mutating func failAllServing() {
         for request in serving.keys.sorted(by: Self.servingOrder) { endServing(request) }
-        servingTickets.removeAll()
-        waitingServingPeers.removeAll()
+        failServingQueue()
         servingVolumeReadWaiters.removeAll()
     }
 

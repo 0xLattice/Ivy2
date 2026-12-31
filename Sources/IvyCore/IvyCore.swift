@@ -141,10 +141,25 @@ public struct IvyCore: Sendable {
     /// Requests holding a serving slot.
     var servingContentRequests: Set<InboundContentRequest> = []
     /// Requests waiting for a serving slot; non-empty only under pressure.
-    var servingTickets: [InboundContentRequest: UInt64] = [:]
+    var servingTickets: [ServingClaim: ServingTicket] = [:]
     var nextServingTicketArrival: UInt64 = 0
-    var waitingServingPeers: [PeerID: WaitingServingPeer] = [:]
+    var waitingServingAccounts: [ServingAccount: WaitingServingAccount] = [:]
+    /// Turns the application holds a slot for.
+    var servingTurns: Set<RequestID> = []
+    var servingCharges: [ServingClaim: ServingCharge] = [:]
+    /// What each account has had for its weight; one behind the virtual
+    /// time counts as at it.
+    var servingPasses: [ServingAccount: Double] = [:]
     var servingVirtualTime: Double = 0
+    /// Volumes served and their bytes: the usual size a granted slot is
+    /// charged before its Volume's own is known.
+    var servedVolumes = 0.0
+    var servedVolumeBytes = 0.0
+    /// Until when `servingBytesPerSecond` holds back new slots.
+    var servingPausedUntil: Duration = .zero
+    public internal(set) var servingShares: [String: ServingShare] = [:]
+    /// The shares covering each root.
+    var servingShareNames: [String: Set<String>] = [:]
     var activeLocalContentRequestCount = 0
     var reservedServingVolumeBytes = 0
     /// Volume reads waiting for serving capacity, in arrival order. Reads are
@@ -414,6 +429,12 @@ public struct IvyCore: Sendable {
                 volumeFetchBecameWritable(fetch, writable: false)
             case .serving(let request):
                 servingTimedOut(request)
+            case .servingRate:
+                dispatchServingSlots()
+            case .servingTurn(let id):
+                // What it sent is not known: it is taken to have sent a
+                // Volume of the usual size, as it was charged.
+                finishServingTurn(id, bytes: Int(servingCharges[.turn(id)]?.ahead ?? 0))
             }
         }
     }
@@ -506,6 +527,8 @@ public struct IvyCore: Sendable {
             complete(id, .flag(recycleSession(ifCurrent: peer)))
         case .disconnectSession(let peer):
             complete(id, .flag(disconnectSession(ifCurrent: peer)))
+        case let .takeServingTurn(rootCID, requester):
+            takeServingTurn(id, rootCID: rootCID, requester: requester)
         }
     }
 
@@ -517,6 +540,8 @@ public struct IvyCore: Sendable {
         case .writable:
             removeWritabilityWaiter(.request(id))
             complete(id, .writable(false))
+        case .servingTurn:
+            cancelServingTurn(id)
         case .volumeFetch(let op):
             finishVolumeFetch(op, .empty)
         case .lookup(let op):
@@ -546,6 +571,10 @@ public struct IvyCore: Sendable {
             announceProvider(rootCID: rootCID, expiresAt: expiresAt)
         case .stopProviding(let rootCID):
             stopProviding(rootCID: rootCID)
+        case let .setServingShare(name, weight, roots):
+            setServingShare(name: name, weight: weight, roots: roots)
+        case let .finishServingTurn(id, bytes):
+            finishServingTurn(id, bytes: bytes)
         case let .reportDeficientContent(rootCID, peer):
             reportDeficientContent(rootCID: rootCID, servedBy: peer)
         case .setContentSource(let present):
@@ -626,7 +655,7 @@ public struct IvyCore: Sendable {
             inFlightVolumeBytes: inFlightVolumeBytes,
             reservedVolumeBytes: reservedVolumeBytes,
             reservedServingVolumeBytes: reservedServingVolumeBytes,
-            servingSlotsHeld: servingContentRequests.count + activeLocalContentRequestCount,
+            servingSlotsHeld: servingSlotsHeld,
             servingRequestsWaiting: servingTickets.count,
             servingVolumeReadsWaiting: servingVolumeReadWaiters.count,
             jobsOutstanding: jobs.count,
@@ -673,6 +702,8 @@ enum TimerKind: Hashable, Sendable {
     case volumeRequest(UInt64)
     case volumeWritable(OpID)
     case serving(InboundContentRequest)
+    case servingRate
+    case servingTurn(RequestID)
 }
 
 /// Every deadline Ivy holds. The shell keeps one timer, set to `earliest`.
@@ -737,4 +768,5 @@ enum RequestBinding: Sendable, Equatable {
     case volumeFetch(OpID)
     case lookup(OpID)
     case providerSearch(OpID)
+    case servingTurn
 }

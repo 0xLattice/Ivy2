@@ -344,5 +344,5 @@ func XCTAssertServingIdle(
     XCTAssertEqual(diagnostics.servingVolumeReadsWaiting, 0, "reads waiting", file: file, line: line)
     XCTAssertEqual(diagnostics.jobsOutstanding, 0, "jobs outstanding", file: file, line: line)
     XCTAssertTrue(node.core.serving.isEmpty, "requests being served", file: file, line: line)
-    XCTAssertTrue(node.core.waitingServingPeers.isEmpty, "waiting peers", file: file, line: line)
+    XCTAssertTrue(node.core.waitingServingAccounts.isEmpty, "waiting accounts", file: file, line: line)
 }

@@ -83,9 +83,10 @@ signatures and decides which of two simultaneous sessions survives.
 
 Signing and verification run inside the step. The core records traffic and
 protocol violations into the ledger and reads only `servingPriority`, when
-content requests contend for serving slots. Every Volume chunk served is
-reported through `recordServed`, which debits the peer's standing by its
-archive bytes. Tally keeps its own clock.
+content requests contend for serving slots. Every Volume chunk served on a
+peer's own account, or with the rest, is reported through `recordServed`,
+which debits the peer's standing by its archive bytes; what a share served is
+not. Tally keeps its own clock.
 
 ## The shell
 

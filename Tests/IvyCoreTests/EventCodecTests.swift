@@ -85,6 +85,8 @@ final class EventCodecTests: XCTestCase {
          .request(RequestID(19), .discoverProviderAddresses(rootCID: "root"))),
         ("request: recycleSession", .request(RequestID(15), .recycleSession(direct))),
         ("request: disconnectSession", .request(RequestID(16), .disconnectSession(relayed))),
+        ("request: takeServingTurn",
+         .request(RequestID(17), .takeServingTurn(rootCID: "root", requester: "203.0.113.7"))),
         ("request: fetchVolumeFromSessions, two sessions",
          .request(RequestID(17), .fetchVolumeFromSessions(
             [direct, relayed], rootCID: "root", maximumArchiveBytes: 4096, maximumEntries: 1))),
@@ -111,6 +113,9 @@ final class EventCodecTests: XCTestCase {
          ]))),
         ("command: setWebAddresses, none", .command(.setWebAddresses([]))),
         ("command: setAutoRelay", .command(.setAutoRelay(true))),
+        ("command: setServingShare",
+         .command(.setServingShare(name: "release", weight: 2.5, roots: ["root", "other"]))),
+        ("command: finishServingTurn", .command(.finishServingTurn(RequestID(17), bytes: 4_096))),
         ("delivered", .delivered(DeliveryToken(21))),
         ("jobFinished: entries",
          .jobFinished(JobID(30), .entries([
@@ -246,6 +251,7 @@ final class EventCodecTests: XCTestCase {
             case .recycleSession: return "request.recycleSession"
             case .disconnectSession: return "request.disconnectSession"
             case .fetchVolumeFromSessions: return "request.fetchVolumeFromSessions"
+            case .takeServingTurn: return "request.takeServingTurn"
             }
         case .cancel: return "cancel"
         case .command(let command):
@@ -260,6 +266,8 @@ final class EventCodecTests: XCTestCase {
             case .setRelaying: return "command.setRelaying"
             case .setWebAddresses: return "command.setWebAddresses"
             case .setAutoRelay: return "command.setAutoRelay"
+            case .setServingShare: return "command.setServingShare"
+            case .finishServingTurn: return "command.finishServingTurn"
             }
         case .delivered: return "delivered"
         case .jobFinished(_, .entries): return "jobFinished.entries"
@@ -323,7 +331,7 @@ final class EventCodecTests: XCTestCase {
     }
 
     func testEveryCaseHasASample() {
-        XCTAssertEqual(Set(Self.events.map { name($0.1) }).count, 41)
+        XCTAssertEqual(Set(Self.events.map { name($0.1) }).count, 44)
         XCTAssertEqual(Set(Self.effects.map { name($0.1) }).count, 38)
         XCTAssertEqual(Set(Self.events.map(\.0)).count, Self.events.count, "descriptions repeat")
         XCTAssertEqual(Set(Self.effects.map(\.0)).count, Self.effects.count, "descriptions repeat")
