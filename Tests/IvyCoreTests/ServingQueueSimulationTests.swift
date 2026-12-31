@@ -379,23 +379,59 @@ final class ServingQueueSimulationTests: XCTestCase {
 
     // MARK: - Shares, the rest and the application's own turns
 
-    // files with a share are served by the share's weight, whoever asks
-    func testSharedFilesAreServedByTheirShareWhoeverAsks() {
+    // what is in no share (the node's chains, its operator's own files) goes before any share
+    func testContentInNoShareGoesBeforeAnyShare() {
         let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
-        let paid = (0..<12).map { "paid-\($0)" }
-        fixture.share("app", weight: 3, paid)
+        let paid = (0..<8).map { "paid-\($0)" }
+        fixture.share("app", weight: 1_000, paid)
         _ = fixture.fetch(0, "holder")
-        // Two strangers ask: one for the app's files, one for files nobody weighted.
+        // The app's files are asked for first, and by a peer with standing.
+        fixture.server.ledger.setServingPriority(4 * gib, for: fixture.clients[1].peer)
         for root in paid { _ = fixture.fetch(1, root) }
         for index in 0..<4 { _ = fixture.fetch(2, "free-\(index)") }
         let order = fixture.drain()
-        // Three of the app's Volumes to each one of the rest's.
-        let free = order.indices.filter { order[$0].hasPrefix("free") }
-        XCTAssertEqual(free.count, 4)
-        for (earlier, later) in zip(free, free.dropFirst()) {
+        XCTAssertEqual(Array(order.prefix(4)), (0..<4).map { "free-\($0)" })
+        XCTAssertEqual(Array(order.dropFirst(4)), paid)
+        XCTAssertGreaterThan(fixture.server.core.servingShares["app"]?.servedBytes ?? 0, 0)
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // shares divide what is left among themselves by weight, whoever asks
+    func testSharesDivideWhatIsLeftByWeight() {
+        let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
+        let big = (0..<12).map { "big-\($0)" }
+        let low = (0..<4).map { "low-\($0)" }
+        fixture.share("big", weight: 0.003, big)
+        fixture.share("low", weight: 0.001, low)
+        _ = fixture.fetch(0, "holder")
+        for root in big { _ = fixture.fetch(1, root) }
+        for root in low { _ = fixture.fetch(2, root) }
+        let order = fixture.drain()
+        // Three of the one's Volumes to each of the other's, whatever unit
+        // the weights are in.
+        let lows = order.indices.filter { order[$0].hasPrefix("low") }
+        XCTAssertEqual(lows.count, 4)
+        for (earlier, later) in zip(lows, lows.dropFirst()) {
             XCTAssertTrue((2...4).contains(later - earlier - 1), "\(order)")
         }
-        XCTAssertGreaterThan(fixture.server.core.servingShares["app"]?.servedBytes ?? 0, 0)
+        XCTAssertServingIdle(fixture.server)
+    }
+
+    // a file in two shares is served on whichever is behind when its turn comes
+    func testAFileInTwoSharesDrawsOnBoth() {
+        let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
+        let both = (0..<12).map { "both-\($0)" }
+        let only = (0..<12).map { "only-\($0)" }
+        fixture.share("a", weight: 1, both)
+        fixture.share("b", weight: 1, both + only)
+        _ = fixture.fetch(0, "holder")
+        for root in both { _ = fixture.fetch(1, root) }
+        for root in only { _ = fixture.fetch(2, root) }
+        let order = fixture.drain()
+        // All of one share and half of the other: three in four.
+        XCTAssertEqual(order.prefix(12).filter { $0.hasPrefix("both") }.count, 9, "\(order)")
+        XCTAssertGreaterThan(fixture.server.core.servingShares["a"]?.servedBytes ?? 0, 0)
+        XCTAssertGreaterThan(fixture.server.core.servingShares["b"]?.servedBytes ?? 0, 0)
         XCTAssertServingIdle(fixture.server)
     }
 
@@ -461,10 +497,25 @@ final class ServingQueueSimulationTests: XCTestCase {
         XCTAssertServingIdle(fixture.server)
     }
 
+    // a file dropped from a share while requests for it wait is the node's own again
+    func testAFileDroppedFromAShareGoesAhead() {
+        let fixture = ServingFixture(clients: 3, maxConcurrentContentRequests: 1)
+        fixture.share("app", weight: 1, ["kept", "dropped"])
+        fixture.share("other", weight: 1_000, (0..<4).map { "other-\($0)" })
+        _ = fixture.fetch(0, "holder")
+        for index in 0..<4 { _ = fixture.fetch(1, "other-\(index)") }
+        _ = fixture.fetch(2, "dropped")
+        fixture.share("app", weight: 1, ["kept"])
+        let order = fixture.drain()
+        XCTAssertEqual(order.first, "dropped", "\(order)")
+        XCTAssertServingIdle(fixture.server)
+    }
+
     // the application's own serving waits in the same queue, by the same weights
     func testApplicationTurnsShareTheQueue() {
         let fixture = ServingFixture(clients: 2, maxConcurrentContentRequests: 1)
         fixture.share("app", weight: 3, ["page"])
+        fixture.share("other", weight: 1, (0..<4).map { "peer-\($0)" })
         _ = fixture.fetch(0, "holder")
         for index in 0..<4 { _ = fixture.fetch(1, "peer-\(index)") }
         let turns = (0..<6).map { _ in fixture.turn("page") }
@@ -539,6 +590,7 @@ final class ServingQueueSimulationTests: XCTestCase {
         let fixture = ServingFixture(clients: 1, servingBytesPerSecond: 1_000)
         fixture.server.stallsStorage = false
         fixture.share("app", weight: 3, ["paid"])
+        fixture.share("other", weight: 1, ["free"])
         let first = fixture.sim.request(.takeServingTurn(rootCID: "paid", requester: "v"), on: fixture.server)
         fixture.sim.send(.command(.finishServingTurn(first, bytes: 100)), to: fixture.server)
         var waiting: [RequestID: String] = [:]

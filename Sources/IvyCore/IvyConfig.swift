@@ -66,10 +66,12 @@ public struct IvyConfig: Sendable {
     /// Volume bytes this node serves each second, to everyone combined;
     /// 0 for no limit.
     public let servingBytesPerSecond: Double
-    /// What each GiB of a peer's standing weighs in contended serving, in
-    /// the unit the operator weights shares in. 0 gives standing no weight.
+    /// What each GiB of a peer's standing weighs in contended serving of
+    /// content in no share, against `servingRestWeight`. 0 gives standing
+    /// no weight.
     public let servingWeightPerGiB: Double
-    /// What every request with no share and no standing weighs together.
+    /// What every request for content in no share, from peers without
+    /// standing, weighs together.
     public let servingRestWeight: Double
     /// Volume requests this node keeps in flight to one peer. A fetch asks
     /// one peer at a time, least loaded first, and waits rather than exceed
